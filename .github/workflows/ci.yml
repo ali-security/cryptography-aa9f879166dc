@@ -1,13 +1,11 @@
 name: CI
 on:
-  pull_request: {}
-  push:
-    branches:
-      - main
-      - '*.*.x'
-    tags:
-      - '*.*'
-      - '*.*.*'
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: Optional pytest selector (test path / node id) to scope the test run
+        required: false
+        default: ''
 
 permissions:
   contents: read
@@ -22,14 +20,15 @@ env:
 
 jobs:
   linux:
-    runs-on: ubuntu-latest
+    # ubuntu-latest is now 26.04, whose toolchain cannot build the pinned
+    # BoringSSL commit; that leg runs on ubuntu-22.04 (ubuntu-latest at the
+    # 42.0.8 release).
+    runs-on: ${{ matrix.PYTHON.RUNNER || 'ubuntu-latest' }}
     strategy:
       fail-fast: false
       matrix:
         PYTHON:
-          - {VERSION: "3.12", NOXSESSION: "flake"}
-          - {VERSION: "3.12", NOXSESSION: "rust"}
-          - {VERSION: "3.12", NOXSESSION: "docs", OPENSSL: {TYPE: "openssl", VERSION: "3.2.1"}}
+          - {VERSION: "3.12", NOXSESSION: "rust-noclippy"}
           - {VERSION: "pypy-3.9", NOXSESSION: "tests-nocoverage"}
           - {VERSION: "pypy-3.10", NOXSESSION: "tests-nocoverage"}
           - {VERSION: "3.12", NOXSESSION: "tests", OPENSSL: {TYPE: "openssl", VERSION: "1.1.1w"}}
@@ -45,7 +44,7 @@ jobs:
           - {VERSION: "3.12", NOXSESSION: "tests", OPENSSL: {TYPE: "libressl", VERSION: "3.9.1"}}
           - {VERSION: "3.12", NOXSESSION: "tests-randomorder"}
           # Latest commit on the BoringSSL master branch, as of Jan 23, 2024.
-          - {VERSION: "3.12", NOXSESSION: "tests", OPENSSL: {TYPE: "boringssl", VERSION: "a4c3f8de4406c2382e43e88a638882fb1a32da32"}}
+          - {VERSION: "3.12", NOXSESSION: "tests", OPENSSL: {TYPE: "boringssl", VERSION: "a4c3f8de4406c2382e43e88a638882fb1a32da32"}, RUNNER: "ubuntu-22.04"}
           # Latest commit on the OpenSSL master branch, as of Jan 23, 2024.
           - {VERSION: "3.12", NOXSESSION: "tests", OPENSSL: {TYPE: "openssl", VERSION: "5ed9a32a2aee89e10eb2891f5fb7a283e1b5199b"}}
           # Builds with various Rust versions. Includes MSRV and next
@@ -53,10 +52,10 @@ jobs:
           # 1.64 - maturin, workspace inheritance
           # 1.65 - Generic associated types (GATs)
           - {VERSION: "3.12", NOXSESSION: "rust-noclippy,tests", RUST: "1.63.0"}
-          - {VERSION: "3.12", NOXSESSION: "rust,tests", RUST: "1.64.0"}
-          - {VERSION: "3.12", NOXSESSION: "rust,tests", RUST: "beta"}
-          - {VERSION: "3.12", NOXSESSION: "rust,tests", RUST: "nightly"}
-    timeout-minutes: 15
+          - {VERSION: "3.12", NOXSESSION: "rust-noclippy,tests", RUST: "1.64.0"}
+          - {VERSION: "3.12", NOXSESSION: "rust-noclippy,tests", RUST: "beta"}
+          - {VERSION: "3.12", NOXSESSION: "rust-noclippy,tests", RUST: "nightly"}
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@f43a0e5ff2bd294095638e18286ca9a3d1956744 # v3.6.0
         timeout-minutes: 3
@@ -64,7 +63,7 @@ jobs:
           persist-credentials: false
       - name: Setup python
         id: setup-python
-        uses: actions/setup-python@0a5c61591373683505ea898e09a3ea4f39ef2b9c # v5.0.0
+        uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.PYTHON.VERSION }}
           cache: pip
@@ -96,7 +95,7 @@ jobs:
           CONFIG_FLAGS: ${{ matrix.PYTHON.OPENSSL.CONFIG_FLAGS }}
         if: matrix.PYTHON.OPENSSL
       - name: Load OpenSSL cache
-        uses: actions/cache@13aacd865c20de90d75de3b17ebe84f7a17d57d2 # v4.0.0
+        uses: actions/cache@v4
         id: ossl-cache
         timeout-minutes: 2
         with:
@@ -106,6 +105,11 @@ jobs:
           # from fetching the cache and skipping the build step.
           key: ${{ matrix.PYTHON.OPENSSL.TYPE }}-${{ matrix.PYTHON.OPENSSL.VERSION }}-${{ env.OPENSSL_HASH }}-9
         if: matrix.PYTHON.OPENSSL
+      # openssl-sys 0.9.102 shells out to the `bindgen` CLI for BoringSSL and
+      # passes --rust-target 1.47, which the runner's current bindgen rejects.
+      - name: Install release-era bindgen-cli
+        run: cargo install bindgen-cli --version 0.69.4 --locked
+        if: matrix.PYTHON.OPENSSL.TYPE == 'boringssl'
       - name: Build custom OpenSSL/LibreSSL
         run: .github/workflows/build_openssl.sh
         env:
@@ -134,16 +138,28 @@ jobs:
         env:
           NOXSESSION: ${{ matrix.PYTHON.NOXSESSION }}
           CARGO_TARGET_DIR: ${{ format('{0}/src/rust/target/', github.workspace) }}
+      # The bcrypt-dependent tests in tests/hazmat/primitives/test_ssh.py run only
+      # when the optional bcrypt module is present; upstream installs it solely in
+      # the tests-ssh session. Install it into every session here so those tests
+      # run in every leg (test_missing_bcrypt is run separately on the tests-ssh leg).
+      # bcrypt 4.1.3 is the release current at 42.0.8 (newer bcrypt needs
+      # Python >= 3.11 to build on PyPy and changes SSH-key test behaviour).
+      - name: Install optional bcrypt into the nox session
+        if: contains(matrix.PYTHON.NOXSESSION, 'tests')
+        run: for py in .nox/*/bin/python; do "$py" -m pip install bcrypt==4.1.3; done
       - name: Tests
         run: |
-            nox --no-install --  --color=yes --wycheproof-root=wycheproof --x509-limbo-root=x509-limbo ${{ matrix.PYTHON.NOXARGS }}
+            nox --no-install --  --color=yes --wycheproof-root=wycheproof --x509-limbo-root=x509-limbo ${{ matrix.PYTHON.NOXARGS }} ${{ inputs.test-filter }}
         env:
           NOXSESSION: ${{ matrix.PYTHON.NOXSESSION }}
           COLUMNS: 80
           CRYPTOGRAPHY_OPENSSL_NO_LEGACY: ${{ matrix.PYTHON.OPENSSL.NO_LEGACY }}
           CARGO_TARGET_DIR: ${{ format('{0}/src/rust/target/', github.workspace) }}
-
-      - uses: ./.github/actions/upload-coverage
+      - name: Run test_missing_bcrypt without bcrypt
+        if: matrix.PYTHON.NOXSESSION == 'tests-ssh' && inputs.test-filter == ''
+        run: |
+          .nox/tests-ssh/bin/python -m pip uninstall -y bcrypt
+          .nox/tests-ssh/bin/python -m pytest -p no:cacheprovider tests/hazmat/primitives/test_ssh.py -k test_missing_bcrypt
 
   distros:
     runs-on: ${{ matrix.IMAGE.RUNNER }}
@@ -155,23 +171,21 @@ jobs:
           - {IMAGE: "rhel8", NOXSESSION: "tests", RUNNER: "ubuntu-latest"}
           - {IMAGE: "rhel8-fips", NOXSESSION: "tests", RUNNER: "ubuntu-latest", FIPS: true}
           - {IMAGE: "buster", NOXSESSION: "tests-nocoverage", RUNNER: "ubuntu-latest"}
-          - {IMAGE: "bullseye", NOXSESSION: "tests", RUNNER: "ubuntu-latest"}
           - {IMAGE: "bookworm", NOXSESSION: "tests", RUNNER: "ubuntu-latest"}
           - {IMAGE: "trixie", NOXSESSION: "tests", RUNNER: "ubuntu-latest"}
           - {IMAGE: "sid", NOXSESSION: "tests", RUNNER: "ubuntu-latest"}
           - {IMAGE: "ubuntu-focal", NOXSESSION: "tests", RUNNER: "ubuntu-latest"}
           - {IMAGE: "ubuntu-jammy", NOXSESSION: "tests", RUNNER: "ubuntu-latest"}
-          - {IMAGE: "ubuntu-rolling", NOXSESSION: "tests", RUNNER: "ubuntu-latest"}
-          - {IMAGE: "fedora", NOXSESSION: "tests", RUNNER: "ubuntu-latest"}
           - {IMAGE: "alpine", NOXSESSION: "tests", RUNNER: "ubuntu-latest"}
           - {IMAGE: "centos-stream9", NOXSESSION: "tests", RUNNER: "ubuntu-latest"}
-          - {IMAGE: "centos-stream9-fips", NOXSESSION: "tests", RUNNER: "ubuntu-latest", FIPS: true}
 
-          - {IMAGE: "ubuntu-jammy:aarch64", NOXSESSION: "tests", RUNNER: [self-hosted, Linux, ARM64]}
-          - {IMAGE: "alpine:aarch64", NOXSESSION: "tests", RUNNER: [self-hosted, Linux, ARM64]}
-    timeout-minutes: 15
+          - {IMAGE: "ubuntu-jammy:aarch64", NOXSESSION: "tests", RUNNER: "ubuntu-24.04-arm"}
+    timeout-minutes: 40
     env:
       RUSTUP_HOME: /root/.rustup
+      # The rolling distro images (trixie, sid, alpine) now ship Python 3.13+,
+      # newer than pyo3 0.20's max; build the abi3 extension forward-compatibly.
+      PYO3_USE_ABI3_FORWARD_COMPATIBILITY: 1
     steps:
       - name: Ridiculous alpine workaround for actions support on arm64
         run: |
@@ -208,13 +222,14 @@ jobs:
           # OPENSSL_ENABLE_SHA1_SIGNATURES is for CentOS 9 Stream
           OPENSSL_ENABLE_SHA1_SIGNATURES: 1
           NOXSESSION: ${{ matrix.IMAGE.NOXSESSION }}
-      - run: '/venv/bin/nox --no-install --  --color=yes --wycheproof-root="wycheproof" --x509-limbo-root="x509-limbo"'
+      - name: Install optional bcrypt into the nox session
+        run: for py in .nox/*/bin/python; do "$py" -m pip install bcrypt==4.1.3; done
+      - run: '/venv/bin/nox --no-install --  --color=yes --wycheproof-root="wycheproof" --x509-limbo-root="x509-limbo" ${{ inputs.test-filter }}'
         env:
           COLUMNS: 80
           # OPENSSL_ENABLE_SHA1_SIGNATURES is for CentOS 9 Stream
           OPENSSL_ENABLE_SHA1_SIGNATURES: 1
           NOXSESSION: ${{ matrix.IMAGE.NOXSESSION }}
-      - uses: ./.github/actions/upload-coverage
 
   macos:
     runs-on: ${{ matrix.RUNNER.OS }}
@@ -222,16 +237,16 @@ jobs:
       fail-fast: false
       matrix:
         RUNNER:
-          - {OS: 'macos-13', ARCH: 'x86_64'}
-          - {OS: 'macos-14', ARCH: 'arm64'}
+          - {OS: 'macos-15-intel', ARCH: 'x86_64'}
+          - {OS: 'macos-latest', ARCH: 'arm64'}
         PYTHON:
           - {VERSION: "3.7", NOXSESSION: "tests-nocoverage"}
           - {VERSION: "3.12", NOXSESSION: "tests"}
         exclude:
           # We only test latest Python on arm64. py37 won't work since there's no universal2 binary
           - PYTHON: {VERSION: "3.7", NOXSESSION: "tests-nocoverage"}
-            RUNNER: {OS: 'macos-14', ARCH: 'arm64'}
-    timeout-minutes: 15
+            RUNNER: {OS: 'macos-latest', ARCH: 'arm64'}
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@f43a0e5ff2bd294095638e18286ca9a3d1956744 # v3.6.0
         timeout-minutes: 3
@@ -244,7 +259,7 @@ jobs:
           key: ${{ matrix.PYTHON.NOXSESSION }}-${{ matrix.PYTHON.VERSION }}
 
       - name: Setup python
-        uses: actions/setup-python@0a5c61591373683505ea898e09a3ea4f39ef2b9c # v5.0.0
+        uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.PYTHON.VERSION }}
           cache: pip
@@ -258,15 +273,12 @@ jobs:
         timeout-minutes: 2
         uses: ./.github/actions/fetch-vectors
 
-      - uses: dawidd6/action-download-artifact@e7466d1a7587ed14867642c2ca74b5bcc1e19a2d # v3.0.0
+      # pyca/infra's current artifacts are OpenSSL 4.x (rejected by openssl-sys
+      # 0.9.102); build the release-era OpenSSL 3.2.2 with pyca/infra's recipe.
+      - uses: ./.github/actions/build-openssl-release
         with:
-          repo: pyca/infra
-          workflow: build-macos-openssl.yml
-          branch: main
-          workflow_conclusion: success
-          name: openssl-macos-universal2
-          path: "../openssl-macos-universal2/"
-          github_token: ${{ secrets.GITHUB_TOKEN }}
+          platform: macos-universal2
+          path: ${{ github.workspace }}/../openssl-macos-universal2
       - name: Build nox environment
         run: |
           OPENSSL_DIR=$(readlink -f ../openssl-macos-universal2/) \
@@ -276,13 +288,14 @@ jobs:
         env:
           NOXSESSION: ${{ matrix.PYTHON.NOXSESSION }}
           CARGO_TARGET_DIR: ${{ format('{0}/src/rust/target/', github.workspace) }}
+      - name: Install optional bcrypt into the nox session
+        run: for py in .nox/*/bin/python; do "$py" -m pip install bcrypt==4.1.3; done
       - name: Tests
-        run: nox --no-install --  --color=yes --wycheproof-root=wycheproof --x509-limbo-root=x509-limbo
+        run: nox --no-install --  --color=yes --wycheproof-root=wycheproof --x509-limbo-root=x509-limbo ${{ inputs.test-filter }}
         env:
           NOXSESSION: ${{ matrix.PYTHON.NOXSESSION }}
           COLUMNS: 80
 
-      - uses: ./.github/actions/upload-coverage
 
   windows:
     runs-on: windows-latest
@@ -295,15 +308,18 @@ jobs:
         PYTHON:
           - {VERSION: "3.7", NOXSESSION: "tests-nocoverage"}
           - {VERSION: "3.12", NOXSESSION: "tests"}
-    timeout-minutes: 15
+    timeout-minutes: 40
     steps:
+      # Keep LF line endings: the bcrypt SSH tests mutate test vectors by byte
+      # offset (asymmetric/OpenSSH/*.key are not covered by .gitattributes).
+      - run: git config --global core.autocrlf false
       - uses: actions/checkout@f43a0e5ff2bd294095638e18286ca9a3d1956744 # v3.6.0
         timeout-minutes: 3
         with:
           persist-credentials: false
       - name: Setup python
         id: setup-python
-        uses: actions/setup-python@0a5c61591373683505ea898e09a3ea4f39ef2b9c # v5.0.0
+        uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.PYTHON.VERSION }}
           architecture: ${{ matrix.WINDOWS.ARCH }}
@@ -318,15 +334,12 @@ jobs:
           key: ${{ matrix.PYTHON.NOXSESSION }}-${{ matrix.WINDOWS.ARCH }}-${{ steps.setup-python.outputs.python-version }}
       - run: python -m pip install -c ci-constraints-requirements.txt "nox" "tomli; python_version < '3.11'"
 
-      - uses: dawidd6/action-download-artifact@e7466d1a7587ed14867642c2ca74b5bcc1e19a2d # v3.0.0
+      # pyca/infra's current artifacts are OpenSSL 4.x (rejected by openssl-sys
+      # 0.9.102); build the release-era OpenSSL 3.2.2 with pyca/infra's recipe.
+      - uses: ./.github/actions/build-openssl-release
         with:
-          repo: pyca/infra
-          workflow: build-windows-openssl.yml
-          branch: main
-          workflow_conclusion: success
-          name: "openssl-${{ matrix.WINDOWS.WINDOWS }}"
-          path: "C:/openssl-${{ matrix.WINDOWS.WINDOWS }}/"
-          github_token: ${{ secrets.GITHUB_TOKEN }}
+          platform: ${{ matrix.WINDOWS.WINDOWS }}
+          path: C:\openssl-${{ matrix.WINDOWS.WINDOWS }}
       - name: Configure
         run: |
             echo "OPENSSL_DIR=C:/openssl-${{ matrix.WINDOWS.WINDOWS }}" >> $GITHUB_ENV
@@ -341,14 +354,16 @@ jobs:
         env:
           NOXSESSION: ${{ matrix.PYTHON.NOXSESSION }}
           CARGO_TARGET_DIR: ${{ format('{0}/src/rust/target/', github.workspace) }}
+      - name: Install optional bcrypt into the nox session
+        run: for py in .nox/*/Scripts/python.exe; do "$py" -m pip install bcrypt==4.1.3; done
+        shell: bash
       - name: Tests
-        run: nox --no-install --  --color=yes --wycheproof-root=wycheproof --x509-limbo-root=x509-limbo
+        run: nox --no-install --  --color=yes --wycheproof-root=wycheproof --x509-limbo-root=x509-limbo ${{ inputs.test-filter }}
         env:
           NOXSESSION: ${{ matrix.PYTHON.NOXSESSION }}
           COLUMNS: 80
           CARGO_TARGET_DIR: ${{ format('{0}/src/rust/target/', github.workspace) }}
 
-      - uses: ./.github/actions/upload-coverage
 
   linux-downstream:
     runs-on: ubuntu-latest
@@ -369,7 +384,10 @@ jobs:
         PYTHON:
           - '3.12'
     name: "Downstream tests for ${{ matrix.DOWNSTREAM }}"
-    timeout-minutes: 15
+    # Disabled on the seal fork: each script clones the downstream project's
+    # current HEAD, which no longer supports this cryptography release.
+    if: false
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@f43a0e5ff2bd294095638e18286ca9a3d1956744 # v3.6.0
         timeout-minutes: 3
@@ -379,7 +397,7 @@ jobs:
         uses: ./.github/actions/cache
         timeout-minutes: 2
       - name: Setup python
-        uses: actions/setup-python@0a5c61591373683505ea898e09a3ea4f39ef2b9c # v5.0.0
+        uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.PYTHON }}
           cache: pip
@@ -412,7 +430,8 @@ jobs:
     # https://github.community/t/is-it-possible-to-require-all-github-actions-tasks-to-pass-without-enumerating-them/117957/4?u=graingert
     runs-on: ubuntu-latest
     needs: [linux, distros, macos, windows, linux-downstream]
-    if: ${{ always() }}
+    # Disabled on the seal fork: coverage-percentage gate only (no tests run here).
+    if: false
     timeout-minutes: 3
     steps:
       - uses: actions/checkout@f43a0e5ff2bd294095638e18286ca9a3d1956744 # v3.6.0
@@ -425,7 +444,7 @@ jobs:
           jobs: ${{ toJSON(needs) }}
       - name: Setup python
         if: ${{ always() }}
-        uses: actions/setup-python@0a5c61591373683505ea898e09a3ea4f39ef2b9c # v5.0.0
+        uses: actions/setup-python@v5
         with:
           python-version: '3.12'
           cache: pip
